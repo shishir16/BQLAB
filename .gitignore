@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local app config, if BQLAB_CONFIG_DIR points inside this repo
+config.json
+config.json.tmp
+config.json.bak
+
+# Service-account keys and other secrets. Never commit these.
+*service-account*.json
+*service_account*.json
+*-sa.json
+*credentials*.json
+client_secret*.json
+secrets/
+
+# Editors and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+logs/
