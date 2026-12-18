@@ -43,11 +43,18 @@ from bqlab.ui.theme import color, mono_font, qcolor
 
 
 class ResultModel(QAbstractTableModel):
-    def __init__(self, columns: list[str], types: list[str], rows: list[list[object]]) -> None:
+    def __init__(
+        self,
+        columns: list[str],
+        types: list[str],
+        rows: list[list[object]],
+        row_offset: int = 0,
+    ) -> None:
         super().__init__()
         self._columns = columns
         self._types = types
         self._rows = rows
+        self._row_offset = max(0, int(row_offset))
 
     def rowCount(self, parent: QModelIndex | None = None) -> int:  # noqa: N802 - Qt API
         if parent is not None and parent.isValid():
@@ -82,6 +89,8 @@ class ResultModel(QAbstractTableModel):
         return None
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):  # noqa: N802
+        if orientation == Qt.Orientation.Vertical and role == Qt.ItemDataRole.DisplayRole:
+            return self._row_offset + section + 1
         if orientation == Qt.Orientation.Horizontal:
             if role == Qt.ItemDataRole.DisplayRole:
                 return self._columns[section]
@@ -129,16 +138,29 @@ class ResultView(QTableView):
         self.customContextMenuRequested.connect(self._menu)
         self._proxy = ResultSortProxy(self)
         self.setModel(self._proxy)
+        # Enabling sorting marks column 0 as descending before any click.
+        # Leave the grid in query order until the user sorts a column.
+        self.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
 
-    def show_rows(self, columns: list[str], types: list[str], rows: list[list[object]]) -> None:
+    def show_rows(
+        self,
+        columns: list[str],
+        types: list[str],
+        rows: list[list[object]],
+        row_offset: int = 0,
+    ) -> None:
         self.setSortingEnabled(False)
-        self._proxy.setSourceModel(ResultModel(columns, types, rows))
+        self._proxy.setSourceModel(ResultModel(columns, types, rows, row_offset))
         self.setSortingEnabled(True)
         self.resizeColumnsToContents()
         header = self.horizontalHeader()
         for column in range(header.count()):
             width = header.sectionSize(column)
             header.resizeSection(column, max(80, min(width, 360)))
+        last_number = max(0, int(row_offset)) + max(len(rows), 1)
+        number_width = self.fontMetrics().horizontalAdvance(str(last_number)) + 18
+        self.verticalHeader().setMinimumWidth(max(36, number_width))
+        self.scrollToTop()
 
     def clear_rows(self) -> None:
         self.show_rows([], [], [])

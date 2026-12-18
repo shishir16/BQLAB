@@ -113,7 +113,12 @@ class ParquetView(QWidget):
         self.page = outcome.page
         self.total_rows = outcome.total_rows
         self.page_rows = len(outcome.rows)
-        self.grid.show_rows(outcome.columns, outcome.column_types, outcome.rows)
+        self.grid.show_rows(
+            outcome.columns,
+            outcome.column_types,
+            outcome.rows,
+            row_offset=outcome.page * outcome.page_size,
+        )
         self.page_label.setText(page_label(outcome.page, outcome.page_size, len(outcome.rows), outcome.total_rows))
         self.status.setText(outcome.summary)
         self._sync_buttons()
