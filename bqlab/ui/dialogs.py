@@ -14,18 +14,29 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QAbstractItemView,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from bqlab.bq import BigQueryError, BigQueryService, format_exception, inspect_key_file
-from bqlab.constants import MAX_FETCH_ROWS, MIN_FETCH_ROWS
+from bqlab.constants import (
+    DEFAULT_PARQUET_EXPIRE_DAYS,
+    MAX_FETCH_ROWS,
+    MAX_PARQUET_EXPIRE_DAYS,
+    MIN_FETCH_ROWS,
+    MIN_PARQUET_EXPIRE_DAYS,
+)
 from bqlab.models import AppSettings, Connection
+from bqlab.parquet import StagingTable, clean_dataset, clean_project, validate_staging
 from bqlab.ui.theme import color, theme_choices
 from bqlab.workers import CallThread
 
@@ -328,6 +339,14 @@ class PreferencesDialog(QDialog):
         selected = self.theme_combo.findData(settings.theme)
         if selected >= 0:
             self.theme_combo.setCurrentIndex(selected)
+        self.parquet_project = QLineEdit(settings.parquet_project)
+        self.parquet_project.setPlaceholderText("Blank uses the connection project")
+        self.parquet_dataset = QLineEdit(settings.parquet_dataset)
+        self.parquet_dataset.setPlaceholderText("Dataset for bq_lab tables")
+        self.parquet_days = QSpinBox()
+        self.parquet_days.setRange(MIN_PARQUET_EXPIRE_DAYS, MAX_PARQUET_EXPIRE_DAYS)
+        self.parquet_days.setValue(settings.parquet_expire_days or DEFAULT_PARQUET_EXPIRE_DAYS)
+        self.parquet_days.setSuffix(" days")
         hint = QLabel(
             "Rows downloaded into the grid. The default is 2,000. "
             "BigQuery still executes the whole statement, so this limit does not reliably reduce bytes billed. "
@@ -335,6 +354,13 @@ class PreferencesDialog(QDialog):
         )
         hint.setWordWrap(True)
         hint.setObjectName("hint")
+        staging_hint = QLabel(
+            "Parquet files are loaded into project.dataset.bq_lab_YYYYMMDD_xxxxxx. "
+            "BigQuery deletes each table after the number of days above. "
+            "Leave the project blank to use the connection project."
+        )
+        staging_hint.setWordWrap(True)
+        staging_hint.setObjectName("hint")
         path = QLabel(str(config_path))
         path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         path.setWordWrap(True)
@@ -344,15 +370,22 @@ class PreferencesDialog(QDialog):
         form = QFormLayout()
         form.addRow("Theme", self.theme_combo)
         form.addRow("Fetch limit", self.rows)
+        staging_title = QLabel("Parquet staging")
+        staging_title.setObjectName("panelHeader")
+        form.addRow(staging_title)
+        form.addRow("Staging project", self.parquet_project)
+        form.addRow("Staging dataset", self.parquet_dataset)
+        form.addRow("Delete staging tables after", self.parquet_days)
         form.addRow("Configuration file", path)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondary")
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(hint)
+        layout.addWidget(staging_hint)
         layout.addWidget(open_button)
         layout.addWidget(buttons)
 
@@ -361,6 +394,26 @@ class PreferencesDialog(QDialog):
 
     def theme_id(self) -> str:
         return str(self.theme_combo.currentData() or "dark")
+
+    def staging_project(self) -> str:
+        return clean_project(self.parquet_project.text())
+
+    def staging_dataset(self) -> str:
+        return clean_dataset(self.parquet_dataset.text())
+
+    def expire_days(self) -> int:
+        return int(self.parquet_days.value())
+
+    def _save(self) -> None:
+        project = self.staging_project()
+        dataset = self.staging_dataset()
+        error = validate_staging(project, dataset, require_dataset=False)
+        if error:
+            QMessageBox.warning(self, "Parquet staging", error)
+            return
+        self.parquet_project.setText(project)
+        self.parquet_dataset.setText(dataset)
+        self.accept()
 
     def _open_folder(self) -> None:
         folder = self._config_path.parent
@@ -411,6 +464,122 @@ class ShortcutsDialog(QDialog):
             self.reject()
             return
         super().keyPressEvent(event)
+
+
+class ParquetTargetDialog(QDialog):
+    """Where parquet files are loaded, and how long BigQuery keeps those tables."""
+
+    def __init__(self, settings: AppSettings, *, require_dataset: bool, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._require_dataset = require_dataset
+        self.setWindowTitle("Parquet staging")
+        self.setMinimumWidth(520)
+        self.project = QLineEdit(settings.parquet_project)
+        self.project.setPlaceholderText("Blank uses the connection project")
+        self.dataset = QLineEdit(settings.parquet_dataset)
+        self.dataset.setPlaceholderText("Dataset for bq_lab tables")
+        self.days = QSpinBox()
+        self.days.setRange(MIN_PARQUET_EXPIRE_DAYS, MAX_PARQUET_EXPIRE_DAYS)
+        self.days.setValue(settings.parquet_expire_days or DEFAULT_PARQUET_EXPIRE_DAYS)
+        self.days.setSuffix(" days")
+        note = QLabel(
+            "Each parquet file is loaded into project.dataset.bq_lab_YYYYMMDD_xxxxxx. "
+            "BigQuery deletes the table after this many days. "
+            "Storage → Delete Old Staging Tables removes any bq_lab tables that are already older than that."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("hint")
+        form = QFormLayout()
+        form.addRow("Project", self.project)
+        form.addRow("Dataset", self.dataset)
+        form.addRow("Keep tables for", self.days)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondary")
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(note)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+
+    def project_id(self) -> str:
+        return clean_project(self.project.text())
+
+    def dataset_id(self) -> str:
+        return clean_dataset(self.dataset.text())
+
+    def expire_days(self) -> int:
+        return int(self.days.value())
+
+    def _save(self) -> None:
+        project = self.project_id()
+        dataset = self.dataset_id()
+        error = validate_staging(project, dataset, require_dataset=self._require_dataset)
+        if error:
+            QMessageBox.warning(self, "Parquet staging", error)
+            return
+        self.project.setText(project)
+        self.dataset.setText(dataset)
+        self.accept()
+
+
+class StagingCleanupDialog(QDialog):
+    def __init__(
+        self,
+        project: str,
+        dataset: str,
+        days: int,
+        tables: list[StagingTable],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Delete old staging tables")
+        self.setMinimumWidth(640)
+        self.setMinimumHeight(360)
+        note = QLabel(
+            f"These bq_lab tables in {project}.{dataset} were created more than {days} days ago. "
+            "Tables with an expiration date are also removed by BigQuery itself. "
+            "Checked tables will be deleted."
+        )
+        note.setWordWrap(True)
+        self.table = QTableWidget(len(tables), 2)
+        self.table.setHorizontalHeaderLabels(["Table", "Created"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for row, item in enumerate(tables):
+            name = QTableWidgetItem(item.name)
+            name.setFlags(name.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            name.setCheckState(Qt.CheckState.Checked)
+            self.table.setItem(row, 0, name)
+            self.table.setItem(row, 1, QTableWidgetItem(item.created))
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Delete selected")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setObjectName("secondary")
+        buttons.accepted.connect(self._confirm)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(note)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(buttons)
+
+    def selected_names(self) -> list[str]:
+        names: list[str] = []
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is not None and item.checkState() == Qt.CheckState.Checked:
+                names.append(item.text())
+        return names
+
+    def _confirm(self) -> None:
+        names = self.selected_names()
+        if not names:
+            QMessageBox.information(self, "Delete old staging tables", "Select at least one table.")
+            return
+        self.accept()
 
 
 def _drop_thread(thread: CallThread) -> None:

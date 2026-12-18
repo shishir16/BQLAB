@@ -29,15 +29,32 @@ from PyQt6.QtWidgets import (
 )
 
 from bqlab import __version__
-from bqlab.bq import BigQueryService, QueryCancelled, QueryHandle, error_line_from_exception, format_exception
+from bqlab.bq import (
+    BigQueryService,
+    ParquetLoad,
+    QueryCancelled,
+    QueryHandle,
+    QueryPage,
+    error_line_from_exception,
+    format_exception,
+)
 from bqlab.config import ConfigStore, Session
-from bqlab.constants import HISTORY_SQL_LIMIT, MAX_FETCH_ROWS, MIN_FETCH_ROWS
+from bqlab.constants import HISTORY_SQL_LIMIT, MAX_FETCH_ROWS, MIN_FETCH_ROWS, PARQUET_PAGE_ROWS
 from bqlab.files import read_text
 from bqlab.models import Connection, QueryOutcome
+from bqlab.parquet import parquet_file_name, staging_table_name, validate_staging
 from bqlab.sqltext import statement_for_cursor, trim_for_execution
 from bqlab.ui.browser import ObjectBrowser
-from bqlab.ui.dialogs import ConnectionDialog, PreferencesDialog, ShortcutsDialog
+from bqlab.ui.buckets import BucketBrowser
+from bqlab.ui.dialogs import (
+    ConnectionDialog,
+    ParquetTargetDialog,
+    PreferencesDialog,
+    ShortcutsDialog,
+    StagingCleanupDialog,
+)
 from bqlab.ui.editor import SqlEditor
+from bqlab.ui.parquet_view import ParquetView
 from bqlab.ui.icons import app_icon
 from bqlab.ui.theme import apply_theme, normalize_theme, theme_choices
 from bqlab.ui.results import BottomPane
@@ -71,6 +88,13 @@ class MainWindow(QMainWindow):
         self._cancel_before_start = False
         self._query_handle: QueryHandle | None = None
         self._query_editor: SqlEditor | None = None
+        self._query_view: ParquetView | None = None
+        self._parquet_page: tuple | None = None
+        self._load_connection_id = ""
+        self._load_uri = ""
+        self._load_project = ""
+        self._load_dataset = ""
+        self._load_days = 7
         self._error_origin = 1
         self._active_connection_id = ""
         self._pending_sql = ""
@@ -142,8 +166,14 @@ class MainWindow(QMainWindow):
         self.browser.setMinimumWidth(220)
         self.bottom.setMinimumHeight(160)
         self.workspace = WorkspacePanel()
+        self.buckets = BucketBrowser(
+            connections=lambda: list(self.session.connections),
+            start_call=self.start_call,
+            log=self.bottom.log,
+        )
         self.side_tabs = QTabWidget()
         self.side_tabs.addTab(self.browser, "BigQuery")
+        self.side_tabs.addTab(self.buckets, "Storage")
         self.side_tabs.addTab(self.workspace, "Workspace")
         self.side_tabs.setMinimumWidth(260)
 
@@ -232,6 +262,9 @@ class MainWindow(QMainWindow):
         self.act_close_sheet.setShortcut(QKeySequence.StandardKey.Close)
         self.act_refresh = QAction("Refresh Browser", self)
         self.act_refresh.setShortcut(QKeySequence("Ctrl+R"))
+        self.act_refresh_buckets = QAction("Refresh Buckets", self)
+        self.act_staging = QAction("Staging Dataset…", self)
+        self.act_cleanup = QAction("Delete Old Staging Tables…", self)
         style = self.style()
         self.act_run.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
         self.act_cancel.setIcon(style.standardIcon(QStyle.StandardPixmap.SP_MediaStop))
@@ -267,6 +300,10 @@ class MainWindow(QMainWindow):
         query_menu.addSeparator()
         query_menu.addAction(self.act_new_sheet)
         query_menu.addAction(self.act_close_sheet)
+        storage_menu = self.menuBar().addMenu("Storage")
+        storage_menu.addAction(self.act_refresh_buckets)
+        storage_menu.addAction(self.act_staging)
+        storage_menu.addAction(self.act_cleanup)
         workspace_menu = self.menuBar().addMenu("Workspace")
         workspace_menu.addAction(self.act_workspace)
         workspace_menu.addAction(self.act_close_workspace)
@@ -275,6 +312,7 @@ class MainWindow(QMainWindow):
         workspace_menu.addAction(self.act_terminal)
         view_menu = self.menuBar().addMenu("View")
         view_menu.addAction(self.act_refresh)
+        view_menu.addAction("Show Storage", lambda: self.side_tabs.setCurrentWidget(self.buckets))
         view_menu.addAction("Show Workspace", lambda: self.side_tabs.setCurrentWidget(self.workspace))
         view_menu.addAction(self.act_terminal)
         theme_menu = view_menu.addMenu("Theme")
@@ -349,6 +387,12 @@ class MainWindow(QMainWindow):
         self.bottom.terminal.shell_changed.connect(self._on_terminal_shell)
         self.workspace.changed.connect(self._on_workspace_changed)
         self.workspace.file_open_requested.connect(self.open_workspace_file)
+        self.act_refresh_buckets.triggered.connect(self.buckets.refresh_buckets)
+        self.act_staging.triggered.connect(lambda: self.edit_staging_target())
+        self.act_cleanup.triggered.connect(self.cleanup_staging)
+        self.buckets.parquet_requested.connect(self.open_parquet)
+        self.buckets.staging_requested.connect(lambda: self.edit_staging_target())
+        self.buckets.connection_changed.connect(lambda _connection_id: self._refresh_staging_label())
 
     def service_for(self, connection_id: str) -> BigQueryService | None:
         return self._services.get(connection_id)
@@ -461,7 +505,7 @@ class MainWindow(QMainWindow):
         self.browser.remove_connection(conn.id)
         for index in range(self.tabs.count()):
             editor = self.tabs.widget(index)
-            if isinstance(editor, SqlEditor) and editor.connection_id == conn.id:
+            if isinstance(editor, (SqlEditor, ParquetView)) and editor.connection_id == conn.id:
                 editor.connection_id = ""
         self._reload_connection_combo()
         self.mark_dirty()
@@ -693,6 +737,10 @@ class MainWindow(QMainWindow):
         self._save_editor(editor, save_as=save_as)
 
     def _execute(self, scope: str, hint: str | None = None) -> None:
+        current = self.tabs.currentWidget()
+        if isinstance(current, ParquetView):
+            self._run_parquet_sql(current)
+            return
         if self._query_active or self._query_queued:
             self.statusBar().showMessage("A query is already running.", 3000)
             return
@@ -843,6 +891,10 @@ class MainWindow(QMainWindow):
             return
         self.fetch_spin.setValue(dialog.fetch_rows())
         self.session.settings.max_fetch_rows = self.fetch_spin.value()
+        self.session.settings.parquet_project = dialog.staging_project()
+        self.session.settings.parquet_dataset = dialog.staging_dataset()
+        self.session.settings.parquet_expire_days = dialog.expire_days()
+        self._refresh_staging_label()
         self.set_theme(dialog.theme_id())
 
     def _on_theme_chosen(self, action: QAction) -> None:
@@ -860,6 +912,8 @@ class MainWindow(QMainWindow):
             editor = self.tabs.widget(index)
             if isinstance(editor, SqlEditor):
                 editor.refresh_theme()
+            elif isinstance(editor, ParquetView):
+                editor.refresh_theme()
         self.bottom.refresh_theme()
         self.mark_dirty()
         self.save_session()
@@ -874,6 +928,7 @@ class MainWindow(QMainWindow):
             f"<h3>{APP_NAME}</h3>"
             f"<p>Version {__version__}</p>"
             "<p>Browse Google BigQuery datasets, tables, and views, inspect schemas, and run SQL. "
+            "The same JSON key can browse Cloud Storage and load a parquet file into a temporary table. "
             "Connections use a service-account JSON key that stays on this computer. "
             "A workspace folder keeps SQL files for a Git repository, and the terminal runs the shell you choose.</p>"
             "<p>The application code is released under the MIT License. "
@@ -913,6 +968,341 @@ class MainWindow(QMainWindow):
             LOGGER.exception("Could not save configuration")
             self.statusBar().showMessage(f"Could not save configuration: {exc}", 6000)
 
+    def open_parquet(self, connection_id: str, uri: str) -> None:
+        if self._query_active or self._query_queued:
+            self.statusBar().showMessage("A query is already running.", 3000)
+            return
+        conn = self._connection(connection_id)
+        if conn is None:
+            self.statusBar().showMessage("Choose a connection.", 4000)
+            return
+        target = self._staging_target(conn, require_dataset=True)
+        if target is None:
+            return
+        project, dataset, days = target
+        self._load_connection_id = connection_id
+        self._load_uri = uri
+        self._load_project = project
+        self._load_dataset = dataset
+        self._load_days = days
+        self._pending_connection_id = connection_id
+        self._query_queued = True
+        self._cancel_before_start = False
+        self._set_running(True)
+        self.statusBar().showMessage(f"Loading {parquet_file_name(uri)}…")
+        self.connect_connection(connection_id, then=self._start_parquet_load)
+
+    def edit_staging_target(self, require_dataset: bool = False) -> bool:
+        dialog = ParquetTargetDialog(self.session.settings, require_dataset=require_dataset, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self.session.settings.parquet_project = dialog.project_id()
+        self.session.settings.parquet_dataset = dialog.dataset_id()
+        self.session.settings.parquet_expire_days = dialog.expire_days()
+        self._refresh_staging_label()
+        self.mark_dirty()
+        self.save_session()
+        project = self.session.settings.parquet_project or "(connection project)"
+        dataset = self.session.settings.parquet_dataset or "(dataset not set)"
+        self.bottom.log(
+            f"Parquet files load into {project}.{dataset} "
+            f"and expire after {self.session.settings.parquet_expire_days} days."
+        )
+        return True
+
+    def cleanup_staging(self) -> None:
+        conn = self._storage_connection()
+        if conn is None:
+            self.statusBar().showMessage("Choose a connection before cleaning up staging tables.", 5000)
+            return
+        target = self._staging_target(conn, require_dataset=True)
+        if target is None:
+            return
+        project, dataset, days = target
+        self.statusBar().showMessage(f"Looking for staging tables older than {days} days…")
+
+        def work(conn: Connection = conn, project: str = project, dataset: str = dataset, days: int = days):
+            return BigQueryService(conn).old_staging_tables(project, dataset, days)
+
+        def ok(result: object) -> None:
+            tables = result if isinstance(result, list) else []
+            if not tables:
+                self.bottom.log(f"No bq_lab tables in {project}.{dataset} are older than {days} days.")
+                QMessageBox.information(
+                    self,
+                    "Delete old staging tables",
+                    f"No bq_lab tables in {project}.{dataset} are older than {days} days.",
+                )
+                self.statusBar().showMessage("No old staging tables.", 5000)
+                return
+            dialog = StagingCleanupDialog(project, dataset, days, tables, self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            self._delete_staging_tables(conn, project, dataset, dialog.selected_names())
+
+        def err(exc: object) -> None:
+            text = format_exception(exc) if isinstance(exc, BaseException) else str(exc)
+            self.bottom.log(text, is_error=True)
+            self.bottom.focus_messages()
+            QMessageBox.critical(self, "Delete old staging tables", text[:4000])
+
+        self.start_call(work, ok, err)
+
+    def _staging_target(self, conn: Connection, *, require_dataset: bool) -> tuple[str, str, int] | None:
+        settings = self.session.settings
+        if require_dataset and not settings.parquet_dataset.strip():
+            if not self.edit_staging_target(require_dataset=True):
+                return None
+            settings = self.session.settings
+        project = settings.parquet_project.strip() or conn.project_id
+        dataset = settings.parquet_dataset.strip()
+        error = validate_staging(project, dataset, require_dataset=require_dataset)
+        if error:
+            QMessageBox.warning(self, "Parquet staging", error)
+            return None
+        return project, dataset, settings.parquet_expire_days
+
+    def _storage_connection(self) -> Connection | None:
+        selected = self._connection(self.buckets.selected_connection_id())
+        if selected is not None:
+            return selected
+        current = self._connection(self.current_connection_id())
+        if current is not None:
+            return current
+        if len(self.session.connections) == 1:
+            return self.session.connections[0]
+        return None
+
+    def _refresh_staging_label(self) -> None:
+        conn = self._storage_connection()
+        fallback = conn.project_id if conn is not None else ""
+        settings = self.session.settings
+        self.buckets.set_target(
+            settings.parquet_project,
+            settings.parquet_dataset,
+            settings.parquet_expire_days,
+            fallback,
+        )
+
+    def _start_parquet_load(self) -> None:
+        if self._closing or self._cancel_before_start:
+            self._cancel_before_start = False
+            self._query_queued = False
+            self._set_running(False)
+            if not self._closing:
+                self.bottom.log("Load cancelled before it started.")
+                self.statusBar().showMessage("Load cancelled.", 4000)
+            return
+        connection_id = self._load_connection_id
+        conn = self._connection(connection_id)
+        service = self._services.get(connection_id) if conn is not None else None
+        if service is None or conn is None:
+            self._query_queued = False
+            self._set_running(False)
+            return
+        uri = self._load_uri
+        project = self._load_project
+        dataset = self._load_dataset
+        days = self._load_days
+        table_id = staging_table_name()
+        handle = QueryHandle()
+        self._query_handle = handle
+        self._query_active = True
+        self._query_queued = False
+        self._query_view = None
+        self._active_connection_id = connection_id
+        self.bottom.log(f"Loading {uri} into {project}.{dataset}.{table_id}…")
+
+        def work() -> ParquetLoad:
+            return service.load_parquet(uri, project, dataset, table_id, days, handle)
+
+        def ok(result: object) -> None:
+            self._end_query_state()
+            if self._closing or not isinstance(result, ParquetLoad):
+                return
+            view = self._open_loaded_parquet(connection_id, result)
+            loaded = f"{result.output_rows:,} rows" if result.output_rows is not None else "the file"
+            self.bottom.log(
+                f"Loaded {result.uri} into {result.project}.{result.dataset}.{result.table} ({loaded}). {result.notice}"
+            )
+            self._run_parquet_sql(view)
+
+        def err(exc: object) -> None:
+            self._end_query_state()
+            if self._closing:
+                return
+            if isinstance(exc, QueryCancelled):
+                self.bottom.log("Load cancelled.")
+                self.statusBar().showMessage("Load cancelled.", 4000)
+                return
+            text = format_exception(exc) if isinstance(exc, BaseException) else str(exc)
+            self.bottom.log(text, is_error=True)
+            self.bottom.focus_messages()
+            QMessageBox.critical(self, "Load parquet", text[:4000])
+
+        self.start_call(work, ok, err)
+
+    def _open_loaded_parquet(self, connection_id: str, result: ParquetLoad) -> ParquetView:
+        view = ParquetView(
+            connection_id=connection_id,
+            uri=result.uri,
+            project=result.project,
+            dataset=result.dataset,
+            table=result.table,
+            location=result.location,
+            notice=result.notice,
+        )
+        view.run_requested.connect(lambda view=view: self._run_parquet_sql(view))
+        view.previous_requested.connect(lambda view=view: self._page_parquet(view, -1))
+        view.next_requested.connect(lambda view=view: self._page_parquet(view, 1))
+        title = self._unique_tab_title(parquet_file_name(result.uri))
+        index = self.tabs.addTab(view, title)
+        self.tabs.setTabToolTip(index, result.uri)
+        self.tabs.setCurrentWidget(view)
+        self._sync_combo_from_editor()
+        self._update_window_title()
+        view.sql.setFocus()
+        return view
+
+    def _run_parquet_sql(self, view: ParquetView, page: int | None = None) -> None:
+        if self._query_active or self._query_queued:
+            self.statusBar().showMessage("A query is already running.", 3000)
+            return
+        if not self._widget_alive(view):
+            return
+        sql = view.sql_text()
+        if not sql.strip():
+            self.statusBar().showMessage("There is no SQL to run.", 4000)
+            return
+        reuse = page is not None and bool(view.job_id) and not view.sql_dirty()
+        if page is not None and not reuse:
+            self.statusBar().showMessage("Run the statement before moving to another page.", 4000)
+            return
+        page_index = 0 if page is None else page
+        conn = self._connection(view.connection_id)
+        if conn is None and len(self.session.connections) == 1:
+            conn = self.session.connections[0]
+            view.connection_id = conn.id
+        if conn is None:
+            self.statusBar().showMessage("Choose a connection for this parquet file.", 4000)
+            return
+        self._pending_connection_id = conn.id
+        self._query_queued = True
+        self._cancel_before_start = False
+        self._parquet_page = (view, sql, page_index, reuse)
+        self._set_running(True)
+        view.set_busy(True)
+        self.connect_connection(conn.id, then=self._start_parquet_query)
+
+    def _start_parquet_query(self) -> None:
+        view = None
+        if self._parquet_page is not None:
+            view = self._parquet_page[0]
+        if self._closing or self._cancel_before_start:
+            self._cancel_before_start = False
+            self._query_queued = False
+            self._set_running(False)
+            if isinstance(view, ParquetView) and self._widget_alive(view):
+                view.set_busy(False)
+            if not self._closing:
+                self.bottom.log("Query cancelled before it started.")
+                self.statusBar().showMessage("Query cancelled.", 4000)
+            return
+        if self._parquet_page is None or not isinstance(view, ParquetView) or not self._widget_alive(view):
+            self._query_queued = False
+            self._set_running(False)
+            return
+        _view, sql, page_index, reuse = self._parquet_page
+        conn = self._connection(view.connection_id)
+        service = self._services.get(conn.id) if conn is not None else None
+        if service is None or conn is None:
+            self._query_queued = False
+            self._set_running(False)
+            view.set_busy(False)
+            return
+        handle = QueryHandle()
+        self._query_handle = handle
+        self._query_active = True
+        self._query_queued = False
+        self._query_view = view
+        self._active_connection_id = conn.id
+        location = view.job_location or view.location
+        job_id = view.job_id if reuse else ""
+
+        def work() -> QueryPage:
+            return service.query_page(
+                sql,
+                page_index,
+                PARQUET_PAGE_ROWS,
+                handle,
+                location=location,
+                job_id=job_id,
+            )
+
+        def ok(result: object) -> None:
+            self._end_query_state()
+            if not self._widget_alive(view):
+                return
+            view.set_busy(False)
+            if isinstance(result, QueryPage):
+                view.show_page(result, sql)
+                self.statusBar().showMessage(result.summary, 6000)
+
+        def err(exc: object) -> None:
+            self._end_query_state()
+            if self._widget_alive(view):
+                view.set_busy(False)
+            if self._closing:
+                return
+            if isinstance(exc, QueryCancelled):
+                self.bottom.log("Query cancelled.")
+                self.statusBar().showMessage("Query cancelled.", 4000)
+                return
+            text = format_exception(exc) if isinstance(exc, BaseException) else str(exc)
+            self.bottom.log(text, is_error=True)
+            self.bottom.focus_messages()
+            self.statusBar().showMessage("Query failed.", 6000)
+
+        self.start_call(work, ok, err)
+
+    def _page_parquet(self, view: ParquetView, delta: int) -> None:
+        if not self._widget_alive(view):
+            return
+        if view.sql_dirty():
+            self.statusBar().showMessage("The SQL changed. Run it before moving to another page.", 5000)
+            return
+        self._run_parquet_sql(view, page=max(0, view.page + delta))
+
+    def _delete_staging_tables(self, conn: Connection, project: str, dataset: str, names: list[str]) -> None:
+        def work() -> tuple[int, list[str]]:
+            return BigQueryService(conn).delete_staging_tables(project, dataset, names)
+
+        def ok(result: object) -> None:
+            deleted, errors = result if isinstance(result, tuple) else (0, ["Cleanup did not finish."])
+            self.bottom.log(f"Deleted {deleted} staging table(s) from {project}.{dataset}.")
+            if errors:
+                text = "\n".join(str(item) for item in errors[:20])
+                self.bottom.log(text, is_error=True)
+                QMessageBox.warning(self, "Delete old staging tables", text[:4000])
+            else:
+                self.statusBar().showMessage(f"Deleted {deleted} staging tables.", 5000)
+
+        def err(exc: object) -> None:
+            text = format_exception(exc) if isinstance(exc, BaseException) else str(exc)
+            self.bottom.log(text, is_error=True)
+            QMessageBox.critical(self, "Delete old staging tables", text[:4000])
+
+        self.start_call(work, ok, err)
+
+    def _unique_tab_title(self, title: str) -> str:
+        existing = {self.tabs.tabText(index) for index in range(self.tabs.count())}
+        if title not in existing:
+            return title
+        number = 2
+        while f"{title} ({number})" in existing:
+            number += 1
+        return f"{title} ({number})"
+
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._closing = True
         self._save_timer.stop()
@@ -944,8 +1334,10 @@ class MainWindow(QMainWindow):
         return widget if isinstance(widget, SqlEditor) else None
 
     def current_connection_id(self) -> str:
-        editor = self.current_editor()
-        return editor.connection_id if editor is not None else ""
+        widget = self.tabs.currentWidget()
+        if isinstance(widget, (SqlEditor, ParquetView)):
+            return widget.connection_id
+        return ""
 
     def _load_worksheets(self) -> None:
         entries = self.session.worksheets or [{}]
@@ -987,7 +1379,16 @@ class MainWindow(QMainWindow):
             self._close_tab(index)
 
     def _close_tab(self, index: int) -> None:
-        editor = self.tabs.widget(index)
+        widget = self.tabs.widget(index)
+        if isinstance(widget, ParquetView):
+            if self._query_view is widget and self._query_handle is not None:
+                self._query_handle.cancel()
+            self.tabs.removeTab(index)
+            widget.deleteLater()
+            if self.tabs.count() == 0:
+                self.new_worksheet()
+            return
+        editor = widget
         if not isinstance(editor, SqlEditor):
             return
         if editor.file_path and editor.toPlainText() != editor.saved_text:
@@ -1105,19 +1506,23 @@ class MainWindow(QMainWindow):
         index = self.connection_combo.findData(current)
         self.connection_combo.setCurrentIndex(index if index >= 0 else 0)
         self.connection_combo.blockSignals(False)
+        self.buckets.reload_connections()
+        self._refresh_staging_label()
         self._update_window_title()
 
     def _sync_combo_from_editor(self) -> None:
-        editor = self.current_editor()
+        current = self.current_connection_id()
         self.connection_combo.blockSignals(True)
-        if editor is None:
-            self.connection_combo.setCurrentIndex(0)
-        else:
-            index = self.connection_combo.findData(editor.connection_id)
-            self.connection_combo.setCurrentIndex(index if index >= 0 else 0)
+        index = self.connection_combo.findData(current)
+        self.connection_combo.setCurrentIndex(index if index >= 0 else 0)
         self.connection_combo.blockSignals(False)
 
     def _on_connection_chosen(self, _index: int) -> None:
+        widget = self.tabs.currentWidget()
+        if isinstance(widget, ParquetView):
+            widget.connection_id = str(self.connection_combo.currentData() or "")
+            self._update_window_title()
+            return
         editor = self.current_editor()
         if editor is None:
             return
@@ -1126,8 +1531,8 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
 
     def _on_tab_changed(self, index: int) -> None:
-        editor = self.tabs.widget(index)
-        if not isinstance(editor, SqlEditor):
+        widget = self.tabs.widget(index)
+        if not isinstance(widget, (SqlEditor, ParquetView)):
             return
         self._sync_combo_from_editor()
         self._update_window_title()
@@ -1163,10 +1568,10 @@ class MainWindow(QMainWindow):
         self.mark_dirty()
 
     def _update_window_title(self) -> None:
-        editor = self.current_editor()
         name = ""
-        if editor is not None and editor.connection_id:
-            conn = self._connection(editor.connection_id)
+        connection_id = self.current_connection_id()
+        if connection_id:
+            conn = self._connection(connection_id)
             if conn is not None:
                 name = conn.name
         parts = [APP_NAME]
@@ -1301,6 +1706,7 @@ class MainWindow(QMainWindow):
         self._query_active = False
         self._query_queued = False
         self._query_handle = None
+        self._query_view = None
         self._set_running(False)
 
     def _set_running(self, running: bool) -> None:
@@ -1317,6 +1723,14 @@ class MainWindow(QMainWindow):
         self._busy = max(0, self._busy - 1)
         if self._busy == 0:
             self.progress.hide()
+
+    @staticmethod
+    def _widget_alive(widget: QWidget) -> bool:
+        try:
+            widget.objectName()
+        except RuntimeError:
+            return False
+        return True
 
     @staticmethod
     def _editor_alive(editor: SqlEditor) -> bool:

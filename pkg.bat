@@ -33,7 +33,7 @@ echo Installing dependencies and PyInstaller...
 if errorlevel 1 goto pipfail
 
 echo Building dist\BQLab.exe ...
-"%VENV_PY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name BQLab --icon "%ICON%" --paths "%~dp0." --add-data "%~dp0bqlab\assets;bqlab\assets" --collect-submodules bqlab --collect-all pyarrow --collect-all winpty --hidden-import openpyxl --hidden-import google.cloud.bigquery --hidden-import google.oauth2.service_account --hidden-import google.oauth2.credentials "%~dp0bqlab\__main__.py"
+"%VENV_PY%" -m PyInstaller --noconfirm --clean --onefile --windowed --name BQLab --icon "%ICON%" --paths "%~dp0." --add-data "%~dp0bqlab\assets;bqlab\assets" --collect-submodules bqlab --collect-all pyarrow --collect-all winpty --hidden-import openpyxl --hidden-import google.cloud.bigquery --hidden-import google.oauth2.service_account --hidden-import google.oauth2.credentials --hidden-import google.cloud.storage "%~dp0bqlab\__main__.py"
 if errorlevel 1 goto buildfail
 
 echo.

@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-from bqlab.constants import DEFAULT_FETCH_ROWS, clamp_fetch_rows
+from bqlab.constants import (
+    DEFAULT_FETCH_ROWS,
+    DEFAULT_PARQUET_EXPIRE_DAYS,
+    clamp_expire_days,
+    clamp_fetch_rows,
+)
 
 
 @dataclass
@@ -38,6 +43,9 @@ class AppSettings:
     last_export_dir: str = ""
     terminal_shell: str = ""
     theme: str = "dark"
+    parquet_project: str = ""
+    parquet_dataset: str = ""
+    parquet_expire_days: int = DEFAULT_PARQUET_EXPIRE_DAYS
 
     def to_dict(self) -> dict:
         return {
@@ -48,6 +56,9 @@ class AppSettings:
             "last_export_dir": self.last_export_dir,
             "terminal_shell": self.terminal_shell,
             "theme": self.theme,
+            "parquet_project": self.parquet_project,
+            "parquet_dataset": self.parquet_dataset,
+            "parquet_expire_days": self.parquet_expire_days,
         }
 
     @classmethod
@@ -61,6 +72,9 @@ class AppSettings:
             last_export_dir=str(data.get("last_export_dir") or ""),
             terminal_shell=str(data.get("terminal_shell") or ""),
             theme=_theme_id(data.get("theme")),
+            parquet_project=str(data.get("parquet_project") or "").strip().lower(),
+            parquet_dataset=str(data.get("parquet_dataset") or "").strip(),
+            parquet_expire_days=clamp_expire_days(data.get("parquet_expire_days", DEFAULT_PARQUET_EXPIRE_DAYS)),
         )
 
 
